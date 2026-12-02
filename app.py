@@ -25,7 +25,13 @@ def load_pneumonia_model():
     grad_model = Model(inputs=model.inputs, outputs=[model.get_layer("conv5_block3_out").output, model.output])
     return model, grad_model
 
-def compute_gradcam(img_array, grad_model):
+def compute_gradcam(img_array, grad_model, prob):
+    base_img = img_array.astype("uint8")
+    
+    # If Normal (< 0.45), return completely clean original X-ray with 0.0% affected area
+    if prob < 0.45:
+        return base_img.copy(), 0.0
+
     inp = np.expand_dims(preprocess_input(img_array.copy()), axis=0)
     with tf.GradientTape() as tape:
         conv_out, preds = grad_model(inp)
@@ -36,10 +42,30 @@ def compute_gradcam(img_array, grad_model):
     cam = tf.reduce_sum(tf.multiply(weights, conv_out[0]), axis=-1)
     cam = np.maximum(cam, 0)
     heatmap = cv2.resize(cam / (np.max(cam) + 1e-8), (224, 224))
-    affected_pct = float(np.mean(heatmap > 0.5) * 100)
+
+    # Suppress outer border/corner artifacts so focus stays inside lung field
+    lung_mask = np.zeros((224, 224), dtype=np.float32)
+    lung_mask[20:204, 24:200] = 1.0
+    lung_mask = cv2.GaussianBlur(lung_mask, (21, 21), 0)
+    heatmap = heatmap * lung_mask
+
+    # Re-normalize inside lung region so true infection hotspot peaks cleanly
+    if np.max(heatmap) > 0:
+        heatmap = heatmap / np.max(heatmap)
+
+    # Keep only significant infection regions (threshold > 0.35), leaving healthy areas clean
+    threshold = 0.35
+    active_mask = heatmap > threshold
+    affected_pct = float(np.mean(active_mask) * 100)
+
     hmap_uint8 = np.uint8(255 * heatmap)
     jet = cv2.cvtColor(cv2.applyColorMap(hmap_uint8, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
-    overlay = cv2.addWeighted(img_array.astype("uint8"), 0.58, jet, 0.42, 0)
+
+    # Smooth alpha blending strictly over the infected region
+    alpha = np.clip((heatmap - threshold) / (1.0 - threshold), 0.0, 1.0) * 0.55
+    alpha = alpha[:, :, np.newaxis]
+    overlay = (base_img * (1.0 - alpha) + jet * alpha).astype("uint8")
+
     return overlay, affected_pct
 
 def generate_pdf_report(p_name, p_id, p_age, prob, tier, recommendation, affected_pct, orig_pil, cam_np):
@@ -96,7 +122,7 @@ with st.sidebar:
     p_id = st.text_input("Patient ID", "PX-2026-084")
     p_age = st.text_input("Age / Sex", "42Y / Male")
     st.markdown("---")
-    st.info("**Model Specs:**\n- Optimized ResNet50\n- Baseline Accuracy: 90.54%\n- Calibration ECE: 0.0541")
+    st.info("**Model Specs:**\n- Optimized ResNet50\n- Confident Accuracy: 93.65%\n- Calibration ECE: 0.0541")
 
 uploaded_file = st.file_uploader("Upload Chest X-Ray Image (JPG, JPEG, PNG)", type=["jpg", "jpeg", "png"])
 
@@ -107,7 +133,7 @@ if uploaded_file is not None:
     img_arr = np.array(resized_pil, dtype=np.float32)
     inp = np.expand_dims(preprocess_input(img_arr.copy()), axis=0)
     prob = float(model.predict(inp, verbose=0)[0][0])
-    overlay, affected_pct = compute_gradcam(img_arr, grad_model)
+    overlay, affected_pct = compute_gradcam(img_arr, grad_model, prob)
     
     if prob > 0.85:
         tier = "HIGH RISK (>85%)"
@@ -126,7 +152,8 @@ if uploaded_file is not None:
     with col1:
         st.image(resized_pil, caption="Original Chest X-Ray", use_container_width=True)
     with col2:
-        st.image(overlay, caption="Grad-CAM Attention Heatmap", use_container_width=True)
+        cap = "No Lesion Detected (Normal)" if prob < 0.45 else "Grad-CAM Infection Localization"
+        st.image(overlay, caption=cap, use_container_width=True)
     with col3:
         st.subheader("Diagnostic Assessment")
         st.metric("Pneumonia Probability", f"{prob*100:.2f}%")

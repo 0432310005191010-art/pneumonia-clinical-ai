@@ -23,7 +23,7 @@ FILE_ID = "17WwxhrteXg-WTSWWNvkh7GZ7K_1wpnl2"
 @st.cache_resource
 def load_pneumonia_model():
     if not os.path.exists(MODEL_PATH):
-        with st.spinner("Downloading Optimized ResNet50 model from cloud storage..."):
+        with st.spinner("Downloading Optimized ResNet50 model..."):
             gdown.download(id=FILE_ID, output=MODEL_PATH, quiet=False)
     model = load_model(MODEL_PATH)
     grad_model = Model(
@@ -35,11 +35,10 @@ def load_pneumonia_model():
 def compute_gradcam(img_array, grad_model, prob):
     base_img = img_array.astype("uint8")
 
-    # ১. যদি Normal (< 45%) হয়, তবে কোনো রঙ ছাড়াই একদম পরিষ্কার X-Ray দেখাবে
+    # Low Risk / Normal (< 45%) হলে কোনো রঙ ছাড়াই পরিষ্কার X-Ray দেখাবে
     if prob < 0.45:
         return base_img.copy(), 0.0
 
-    # ২. Positive / Borderline হলে সঠিক Class-Discriminative Grad-CAM বের করা
     inp = np.expand_dims(preprocess_input(img_array.copy()), axis=0)
     with tf.GradientTape() as tape:
         conv_out, preds = grad_model(inp)
@@ -53,7 +52,7 @@ def compute_gradcam(img_array, grad_model, prob):
     heatmap = np.maximum(heatmap, 0)
     heatmap = cv2.GaussianBlur(heatmap, (11, 11), 0)
 
-    # ৩. ফুসফুসের বাইরের বর্ডার/কর্নার/ডায়াফ্রাম নয়েজ বাদ দেওয়ার অ্যানাটমিক্যাল মাস্ক
+    # ফুসফুসের বাইরের বর্ডার/কর্নার নয়েজ বাদ দেওয়ার অ্যানাটমিক্যাল মাস্ক
     lung_mask = np.zeros((224, 224), dtype=np.float32)
     lung_mask[24:172, 28:194] = 1.0
     lung_mask = cv2.GaussianBlur(lung_mask, (29, 29), 0)
@@ -62,10 +61,7 @@ def compute_gradcam(img_array, grad_model, prob):
     if np.max(heatmap) > 0:
         heatmap = heatmap / np.max(heatmap)
 
-    # ৪. Gamma sharpening: দুর্বল সাইড-নয়েজ মুছে মূল ইনফেকশন জায়গাটিকে স্পষ্ট করে
     heatmap = np.power(heatmap, 1.7)
-
-    # ৫. শুধুমাত্র মূল ইনফেকশন অংশেই (threshold > 0.48) রঙ বসানো, সুস্থ ফুসফুস পরিষ্কার রাখা
     threshold = 0.48
     active_mask = heatmap > threshold
     affected_pct = float(np.mean(active_mask) * 100)
@@ -93,7 +89,6 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
     pdf = FPDF()
     pdf.add_page()
     
-    # Header Banner
     pdf.set_fill_color(24, 58, 90)
     pdf.rect(0, 0, 210, 28, 'F')
     pdf.set_text_color(255, 255, 255)
@@ -103,7 +98,6 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
     pdf.cell(0, 6, f"Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')} | Model: Optimized ResNet50 (AUC: 0.9705)", ln=True, align="C")
     pdf.ln(12)
 
-    # 1. Patient Information
     pdf.set_text_color(0, 0, 0)
     pdf.set_font("Arial", "B", 12)
     pdf.cell(0, 8, "1. Patient Information", ln=True)
@@ -114,7 +108,6 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
     pdf.cell(95, 7, "Modality: Chest X-Ray (PA/AP View)", border=1, ln=True)
     pdf.ln(6)
 
-    # 2. AI Diagnostic Summary
     pdf.set_font("Arial", "B", 12)
     pdf.cell(0, 8, "2. AI Diagnostic & Calibration Summary", ln=True)
     pdf.set_font("Arial", "", 11)
@@ -128,7 +121,6 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
     pdf.multi_cell(0, 7, f"Clinical Action Note: {recommendation}", border=1)
     pdf.ln(6)
 
-    # 3. Visual Localization
     pdf.set_font("Arial", "B", 12)
     pdf.cell(0, 8, "3. Radiograph & Grad-CAM Visual Localization", ln=True)
     with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as f1, tempfile.NamedTemporaryFile(delete=False, suffix=".png") as f2:
@@ -144,7 +136,6 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
     pdf.multi_cell(0, 5, "Disclaimer: AI-assisted clinical decision-support tool. Must be verified by a certified radiologist.")
     return bytes(pdf.output())
 
-# App UI
 st.title("🫁 PneumoAI: Explainable Pneumonia Detection & Clinical Triage")
 st.markdown("**Team:** Khan Abid Pias, Al Arafat Ovi & Saiful Islam Shova | **Supervisor:** Ratul Mandal")
 

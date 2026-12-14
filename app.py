@@ -35,11 +35,8 @@ def load_pneumonia_model():
 def create_anatomical_lung_mask():
     """বাম ও ডান ফুসফুসের ভেতরের সঠিক অংশের জন্য মাস্ক (কাঁধ, গলা ও বাইরের বর্ডার বাদ দিয়ে)"""
     mask = np.zeros((224, 224), dtype=np.float32)
-    # ডান ফুসফুস (ছবির বাম পাশ): y=58 থেকে 168, x=42 থেকে 104
     cv2.ellipse(mask, center=(73, 114), axes=(30, 54), angle=0, startAngle=0, endAngle=360, color=1.0, thickness=-1)
-    # বাম ফুসফুস (ছবির ডান পাশ): y=58 থেকে 168, x=120 থেকে 182
     cv2.ellipse(mask, center=(151, 114), axes=(30, 54), angle=0, startAngle=0, endAngle=360, color=1.0, thickness=-1)
-    # প্রান্তগুলো মসৃণ করার জন্য ব্লার
     mask = cv2.GaussianBlur(mask, (25, 25), 0)
     if np.max(mask) > 0:
         mask = mask / np.max(mask)
@@ -65,7 +62,6 @@ def compute_gradcam(img_array, grad_model, prob):
     heatmap = np.maximum(heatmap, 0)
     heatmap = cv2.GaussianBlur(heatmap, (11, 11), 0)
 
-    # ফুসফুসের ভেতরেই সীমাবদ্ধ রাখার অ্যানাটমিক্যাল মাস্ক
     lung_mask = create_anatomical_lung_mask()
     heatmap = heatmap * lung_mask
 
@@ -74,6 +70,26 @@ def compute_gradcam(img_array, grad_model, prob):
 
     heatmap = np.power(heatmap, 1.35)
     threshold = 0.38
+    binary_mask = (heatmap > threshold).astype(np.uint8)
+
+    # প্রধান একটি মাত্র ইনফেকশন অঞ্চল (Dominant Lesion) রাখা এবং ছোট গৌণ দাগ বাদ দেওয়া
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
+    if num_labels > 1:
+        best_label = 1
+        best_score = -1.0
+        for lbl in range(1, num_labels):
+            region_mask = (labels == lbl)
+            # অঞ্চলের তীব্রতা ও আকারের ভিত্তিতে প্রধান ইনফেকশন নির্ণয়
+            score = float(np.sum(heatmap[region_mask]))
+            if score > best_score:
+                best_score = score
+                best_label = lbl
+        primary_mask = (labels == best_label).astype(np.float32)
+        primary_mask = cv2.GaussianBlur(primary_mask, (15, 15), 0)
+        heatmap = heatmap * primary_mask
+        if np.max(heatmap) > 0:
+            heatmap = heatmap / np.max(heatmap)
+
     active_mask = heatmap > threshold
     affected_pct = float(np.mean(active_mask) * 100)
 

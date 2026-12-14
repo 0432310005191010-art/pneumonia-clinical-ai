@@ -32,6 +32,19 @@ def load_pneumonia_model():
     )
     return model, grad_model
 
+def create_anatomical_lung_mask():
+    """বাম ও ডান ফুসফুসের ভেতরের সঠিক অংশের জন্য মাস্ক (কাঁধ, গলা ও বাইরের বর্ডার বাদ দিয়ে)"""
+    mask = np.zeros((224, 224), dtype=np.float32)
+    # ডান ফুসফুস (ছবির বাম পাশ): y=58 থেকে 168, x=42 থেকে 104
+    cv2.ellipse(mask, center=(73, 114), axes=(30, 54), angle=0, startAngle=0, endAngle=360, color=1.0, thickness=-1)
+    # বাম ফুসফুস (ছবির ডান পাশ): y=58 থেকে 168, x=120 থেকে 182
+    cv2.ellipse(mask, center=(151, 114), axes=(30, 54), angle=0, startAngle=0, endAngle=360, color=1.0, thickness=-1)
+    # প্রান্তগুলো মসৃণ করার জন্য ব্লার
+    mask = cv2.GaussianBlur(mask, (25, 25), 0)
+    if np.max(mask) > 0:
+        mask = mask / np.max(mask)
+    return mask
+
 def compute_gradcam(img_array, grad_model, prob):
     base_img = img_array.astype("uint8")
 
@@ -52,24 +65,22 @@ def compute_gradcam(img_array, grad_model, prob):
     heatmap = np.maximum(heatmap, 0)
     heatmap = cv2.GaussianBlur(heatmap, (11, 11), 0)
 
-    # ফুসফুসের বাইরের বর্ডার/কর্নার নয়েজ বাদ দেওয়ার অ্যানাটমিক্যাল মাস্ক
-    lung_mask = np.zeros((224, 224), dtype=np.float32)
-    lung_mask[24:172, 28:194] = 1.0
-    lung_mask = cv2.GaussianBlur(lung_mask, (29, 29), 0)
+    # ফুসফুসের ভেতরেই সীমাবদ্ধ রাখার অ্যানাটমিক্যাল মাস্ক
+    lung_mask = create_anatomical_lung_mask()
     heatmap = heatmap * lung_mask
 
     if np.max(heatmap) > 0:
         heatmap = heatmap / np.max(heatmap)
 
-    heatmap = np.power(heatmap, 1.7)
-    threshold = 0.48
+    heatmap = np.power(heatmap, 1.35)
+    threshold = 0.38
     active_mask = heatmap > threshold
     affected_pct = float(np.mean(active_mask) * 100)
 
     hmap_uint8 = np.uint8(255 * heatmap)
     jet = cv2.cvtColor(cv2.applyColorMap(hmap_uint8, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
 
-    alpha = np.clip((heatmap - threshold) / (1.0 - threshold), 0.0, 1.0) * 0.65
+    alpha = np.clip((heatmap - threshold) / (1.0 - threshold), 0.0, 1.0) * 0.68
     alpha = alpha[:, :, np.newaxis]
     overlay = (base_img * (1.0 - alpha) + jet * alpha).astype("uint8")
 
@@ -78,9 +89,9 @@ def compute_gradcam(img_array, grad_model, prob):
 def get_severity_label(prob, affected_pct):
     if prob < 0.45:
         return "None (Healthy Lung Field)"
-    elif affected_pct < 10.0:
+    elif affected_pct < 8.0:
         return "Focal / Mild Consolidation"
-    elif affected_pct < 22.0:
+    elif affected_pct < 18.0:
         return "Moderate Lobar Involvement"
     else:
         return "Extensive / Severe Consolidation"
@@ -101,7 +112,7 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
     pdf.set_text_color(0, 0, 0)
     pdf.set_font("Arial", "B", 12)
     pdf.cell(0, 8, "1. Patient Information", ln=True)
-    pdf.set_font("Arial", "", 11)
+    pdf.set_font("Arial", "", 10.5)
     pdf.cell(95, 7, f"Patient Name: {p_name}", border=1)
     pdf.cell(95, 7, f"Patient ID: {p_id}", border=1, ln=True)
     pdf.cell(95, 7, f"Age / Sex: {p_age}", border=1)
@@ -110,14 +121,14 @@ def generate_pdf_report(p_name, p_id, p_age, prob, tier, severity, recommendatio
 
     pdf.set_font("Arial", "B", 12)
     pdf.cell(0, 8, "2. AI Diagnostic & Calibration Summary", ln=True)
-    pdf.set_font("Arial", "", 11)
+    pdf.set_font("Arial", "", 10.5)
     pdf.cell(95, 7, f"Pneumonia Probability: {prob*100:.2f}%", border=1)
-    pdf.cell(95, 7, f"Clinical Triage Tier: {tier}", border=1, ln=True)
+    pdf.cell(95, 7, f"Triage Tier: {tier}", border=1, ln=True)
     pdf.cell(95, 7, f"Highlighted Lung Region: {affected_pct:.1f}%", border=1)
     pdf.cell(95, 7, f"Radiological Extent: {severity}", border=1, ln=True)
-    pdf.cell(190, 7, "XAI Localization Method: Thresholded Grad-CAM (conv5_block3_out)", border=1, ln=True)
+    pdf.cell(190, 7, "XAI Localization Method: Anatomically Masked Grad-CAM (conv5_block3_out)", border=1, ln=True)
     pdf.ln(4)
-    pdf.set_font("Arial", "B", 11)
+    pdf.set_font("Arial", "B", 10.5)
     pdf.multi_cell(0, 7, f"Clinical Action Note: {recommendation}", border=1)
     pdf.ln(6)
 
@@ -145,7 +156,7 @@ with st.sidebar:
     p_id = st.text_input("Patient ID", "PX-2026-084")
     p_age = st.text_input("Age / Sex", "42Y / Male")
     st.markdown("---")
-    st.info("**Model & XAI Specs:**\n- Architecture: Optimized ResNet50\n- Confident Accuracy: 93.65%\n- Calibration ECE: 0.0541\n- XAI: Thresholded Grad-CAM")
+    st.info("**Model & XAI Specs:**\n- Architecture: Optimized ResNet50\n- Confident Accuracy: 93.65%\n- Calibration ECE: 0.0541\n- XAI: Anatomically Masked Grad-CAM")
 
 uploaded_file = st.file_uploader("Upload Chest X-Ray Image (JPG, JPEG, PNG)", type=["jpg", "jpeg", "png"])
 
@@ -165,7 +176,7 @@ if uploaded_file is not None:
         color = "red"
         rec = "Strong radiological indicators of Pneumonia detected. Immediate medical consultation recommended."
     elif prob >= 0.45:
-        tier = "UNCERTAIN / BORDERLINE (45%-85%)"
+        tier = "BORDERLINE (45%-85%)"
         color = "orange"
         rec = "Borderline confidence score. Flagged for mandatory secondary review by a senior radiologist."
     else:
